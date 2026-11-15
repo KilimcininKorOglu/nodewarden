@@ -9,10 +9,12 @@ concurrency:
   group: sync-upstream
   cancel-in-progress: false
 
+# The push uses SYNC_TOKEN, not GITHUB_TOKEN: GitHub refuses a GITHUB_TOKEN
+# push that changes a file under .github/workflows/, and upstream edits its
+# workflows. A push made with SYNC_TOKEN also triggers deploy.yml, which a
+# GITHUB_TOKEN push never does.
 permissions:
-  actions: write
-  contents: write
-  issues: write
+  contents: read
 
 env:
   UPSTREAM: https://github.com/shuaiplus/nodewarden.git
@@ -29,6 +31,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN }}
 
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
@@ -118,37 +121,17 @@ jobs:
         if: steps.merge.outputs.resolved == 'clean' || steps.merge.outputs.resolved == 'autoresolved'
         run: node scripts/apply-fork-patches.cjs --check
 
+      # This push triggers deploy.yml, because it is made with SYNC_TOKEN.
       - name: Push merged changes
         if: steps.merge.outputs.resolved == 'clean' || steps.merge.outputs.resolved == 'autoresolved'
         run: git push origin main
 
-      - name: Deploy the merged code
-        if: steps.merge.outputs.resolved == 'clean' || steps.merge.outputs.resolved == 'autoresolved'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        # A push made with GITHUB_TOKEN starts no other workflow, so the push
-        # above never triggers deploy.yml and the merge would sit undeployed.
-        # workflow_dispatch is the one event GITHUB_TOKEN is allowed to start.
-        run: gh workflow run deploy.yml --ref main
-
-      - name: Close a stale conflict issue
-        if: steps.merge.outputs.resolved == 'clean' || steps.merge.outputs.resolved == 'autoresolved'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          existing=$(gh issue list --state open --label upstream-sync --limit 1 --json number --jq '.[0].number // empty')
-          if [ -n "$existing" ]; then
-            gh issue close "$existing" --comment "The upstream sync merged and pushed successfully, so this is resolved."
-          fi
-
       - name: Report an unresolvable conflict
         if: steps.merge.outputs.resolved == 'no'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CONFLICTS: ${{ steps.merge.outputs.conflicts }}
           FOREIGN: ${{ steps.merge.outputs.foreign }}
           BEHIND: ${{ steps.check.outputs.behind }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           # Quoted heredocs keep the Markdown backticks literal; only the table
           # rows interpolate values, and they go through printf.
@@ -161,8 +144,7 @@ jobs:
           EOF
             printf '| Commits behind upstream | %s |\n' "$BEHIND"
             printf '| Conflicting files | %s |\n' "$CONFLICTS"
-            printf '| Not auto-resolvable | %s |\n' "$FOREIGN"
-            printf '| Run | %s |\n\n' "$RUN_URL"
+            printf '| Not auto-resolvable | %s |\n\n' "$FOREIGN"
             cat <<'EOF'
           Conflicts in the fork-owned files are resolved automatically. The files above are outside that set, so upstream changed something this fork also changed in a way no script can reconcile.
 
@@ -176,21 +158,7 @@ jobs:
 
           The push triggers the deploy workflow.
           EOF
-          } > /tmp/issue-body.md
-
-          # --force updates the label when it already exists instead of failing.
-          gh label create upstream-sync --color B60205 --description "Upstream sync is blocked" --force
-
-          existing=$(gh issue list --state open --label upstream-sync --limit 1 --json number --jq '.[0].number // empty')
-          if [ -n "$existing" ]; then
-            gh issue comment "$existing" --body-file /tmp/issue-body.md
-            gh issue edit "$existing" --title "Upstream sync blocked: ${BEHIND} commit(s) behind"
-          else
-            gh issue create \
-              --label upstream-sync \
-              --title "Upstream sync blocked: ${BEHIND} commit(s) behind" \
-              --body-file /tmp/issue-body.md
-          fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
           # Fail the run so the red check and its notification reach the owner.
           # A green run for a blocked sync is how an unapplied upstream fix
